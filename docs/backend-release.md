@@ -4,6 +4,27 @@ The plugin's default backend is built from the upstream commit and toolchain rec
 
 The current pin is `4.36.0-magpie.1` (tag `backend-v4.36.0-magpie.1`), built from upstream v4.36.0 commit `5403f8acefb9413930d49c1d9e6affdba3fc916d`. The SHA-256 of `patches/argon.patch` is `c6952a2577753b0773d5967b31b9a62bb0ff7e5008943c80bec56a2ff91e1322`. The six platform binaries are published on that tag. Already published tags, including `backend-v4.35.0-magpie.1` and `backend-v4.34.1-magpie.2`, are left unchanged.
 
+### Tool-dispatch test branch (not a release)
+
+From a fresh checkout, use **`npm run test:tools`** (Node 22+, Git, tar and Go).
+This runs the plugin checks and tests, extracts the pinned Go commit in a temporary
+directory, applies the verified original patch followed by `patches/tool-dispatch.patch`,
+runs the Go tests and builds only a host binary under `backend-build/tool-candidate/`.
+The first build may download the public backend source, Go 1.27.1 and module dependencies.
+It does not start or install the binary, import credentials or update the release pins.
+Normal installs still use the official backend and therefore do **not** exercise this fix.
+
+The candidate waits for complete upstream tool output, checks declared names and
+tool choice, and rejects unchanged Pi edits before dispatch (`tool_edit_no_change`).
+JSON returns HTTP 422; an already-open stream reports the failure in-band. Do not
+automatically replay the edit. The paired plugin preserves validated arguments
+while still cleaning display citations. Synthetic tests cover revised drafts,
+literal Markdown, empty edits, and split SSE. Real response quality and added
+latency remain unmeasured. Test actual writes only in a disposable workspace with
+normal host approval and verify the file diff. Do not replace a working installation.
+
+### Official release process
+
 For a new backend release:
 
 1. Choose a new backend version and tag in `lib/backend-release.json`. Never replace files under an already published backend tag: older plugins pin those hashes. Update the upstream commit or patch when needed.

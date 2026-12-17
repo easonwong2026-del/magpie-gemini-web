@@ -62,6 +62,7 @@
   "license": "MIT",
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:tools": "npm run check && npm test && node scripts/backend-release.mjs --tool-candidate",
     "check": "node scripts/check-guardrails.mjs",
     "interrogate": "node scripts/interrogate-diff.mjs",
     "release:plugin": "node scripts/release-plugin.mjs",

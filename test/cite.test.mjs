@@ -228,6 +228,34 @@ describe('29. Gemini citation markers are taken out of replies', () => {
       body: JSON.stringify({ model: 'gemini-4-argon', stream, messages: [{ role: 'user', content: 'hi' }] })
     }, async () => ({ type: 'api', key: 'k', metadata: { baseURL } }), settings({ baseURL, ...options }));
 
+    it('preserves validated tool arguments in JSON and split SSE while cleaning display text', async () => {
+      const args = JSON.stringify({ edits: [{ oldText: 'one [cite: 1]', newText: 'one' }] });
+      const call = { name: 'edit', arguments: args };
+      handler = (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'X-Gemini-Tool-Arguments': 'verbatim' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'one [cite: 1]', tool_calls: [{ function: call }] } }] }));
+      };
+      const reply = (await (await ask(false)).json()).choices[0].message;
+      assert.equal(reply.content, 'one');
+      assert.equal(reply.tool_calls[0].function.arguments, args);
+
+      handler = (req, res) => {
+        const i = args.indexOf('[cite') + 3;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Gemini-Tool-Arguments': 'verbatim' });
+        res.end(sse([
+          chunk({ content: 'one [cite: 1]' }),
+          chunk({ tool_calls: [{ index: 0, id: 'c1', function: { name: 'edit', arguments: args.slice(0, i) } }] }),
+          chunk({ tool_calls: [{ index: 0, function: { arguments: args.slice(i) } }] }),
+          chunk({}, { finish_reason: 'tool_calls' }),
+          '[DONE]'
+        ]));
+      };
+      const events = await readEvents((await ask(true)).body);
+      assert.equal(joined(events, e => e.choices?.[0]?.delta?.content), 'one');
+      assert.equal(joined(events, e => e.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments), args);
+      assert.equal(events.at(-1), '[DONE]');
+    });
+
     it('strips a streamed and a whole reply, and leaves an error as it came', async () => {
       handler = (req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });

@@ -1,0 +1,738 @@
+diff --git a/internal/app/cite_tool_test.go b/internal/app/cite_tool_test.go
+index a9585249776066876886df9632f9e96cc57ca17e..7ebfa6fd4296543eed5cdc3daaf4284cfab30dbc 100644
+--- a/internal/app/cite_tool_test.go
++++ b/internal/app/cite_tool_test.go
+@@ -84,7 +84,7 @@ func TestParseToolCallsWithCiteMarkers(t *testing.T) {
+ 		t.Fatalf("content = %q", args["content"])
+ 	}
+ 
+-	done := toolCallComplete(toolsFixture("bash"))
++	done := firstClosedToolFence(toolsFixture("bash"))
+ 	if done == nil || !done(cited) || !done(adjacent) || !done(plain) {
+ 		t.Fatal("toolCallComplete rejected a cited or plain bash call")
+ 	}
+@@ -102,7 +102,7 @@ func TestCitedToolCallStreamsBeforeParse(t *testing.T) {
+ 		"[cite_start]写一下 [cite: 1]\n```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}[cite: 2]\n",
+ 		"[cite_start]写一下 [cite: 1]\n```tool_call\n{\"name\":\"bash\",\"arguments\":{\"command\":\"ls\"}}[cite: 2]\n```\n好了[cite_end]",
+ 	}
+-	done := toolCallComplete(toolsFixture("bash"))
++	done := firstClosedToolFence(toolsFixture("bash"))
+ 	if done(frames[0]) || done(frames[1]) || !done(frames[2]) {
+ 		t.Fatal("early completion did not follow the closed fence")
+ 	}
+diff --git a/internal/app/conversation.go b/internal/app/conversation.go
+index 7991ed073136e034ec62732c002d1f91021c4008..a3911a8ad7b1ec9b61d29b2962256620f3cce91f 100644
+--- a/internal/app/conversation.go
++++ b/internal/app/conversation.go
+@@ -652,10 +652,10 @@ func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc M
+ 			logf("[conv] 让模型重写 tool_call 的那一轮没成：%v", retryErr)
+ 		}
+ 	}
++	if err := rejectInvalidToolTurn(len(res.Raw), tools, toolChoice, toolCalls, fenceDiags); err != nil {
++		return "", nil, res, err
++	}
+ 	if text == "" && len(toolCalls) == 0 {
+-		if len(fenceDiags) > 0 {
+-			return "", nil, res, unparseableToolCallError(len(res.Raw), fenceDiags)
+-		}
+ 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
+ 	}
+ 	// Save the exact logical assistant turn, including tool calls. Only the new
+diff --git a/internal/app/conversation_test.go b/internal/app/conversation_test.go
+index 51c43e8f1bacddd9ec5439c279b3186111389053..c9a57f20393a7e9961f1a803b90c2c38c13840e8 100644
+--- a/internal/app/conversation_test.go
++++ b/internal/app/conversation_test.go
+@@ -306,7 +306,13 @@ func TestCallGeminiConvChangedHistoryOrScopeStartsFresh(t *testing.T) {
+ 			stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+ 				turns = append(turns, st.turn)
+ 				st.turn++
+-				return &StreamResult{Raw: conversationTestRaw(t, "answer")}, nil
++				answer := "answer"
++				if change == "choice" && len(turns) == 2 {
++					// The second request requires a tool; keep this a continuation
++					// isolation test by supplying a conforming reply for that request.
++					answer = fencedTool("read_file", `{"path":"fixture.md"}`)
++				}
++				return &StreamResult{Raw: conversationTestRaw(t, answer)}, nil
+ 			})
+ 			if _, _, _, err := callGeminiConv(context.Background(), first, mc, tools, choice, nil, nil, conversationOptions{requestScope: scope}); err != nil {
+ 				t.Fatal(err)
+diff --git a/internal/app/gemini_api.go b/internal/app/gemini_api.go
+index 8b85d0ae39eb8f909c08058239238da0e775c0ec..a11e022fb77314ef4ed2e5b4b7bfd966ebac2c3d 100644
+--- a/internal/app/gemini_api.go
++++ b/internal/app/gemini_api.go
+@@ -274,7 +274,7 @@ func mediaPart(mime, src string) (map[string]interface{}, error) {
+ // geminiStatus 把 HTTP 状态码映射成 Google 错误体里的 status 字符串。
+ func geminiStatus(code int) string {
+ 	switch code {
+-	case 400:
++	case 400, 422:
+ 		return "INVALID_ARGUMENT"
+ 	case 401:
+ 		return "UNAUTHENTICATED"
+@@ -305,6 +305,9 @@ func writeGeminiCallError(w http.ResponseWriter, err error) {
+ 		writeGeminiError(w, 400, e.Error())
+ 	case *RateLimitError:
+ 		writeGeminiError(w, 429, e.Error())
++	case *toolDispatchError:
++		w.Header().Set("X-Should-Retry", "false")
++		writeGeminiError(w, 422, e.code+": "+e.message)
+ 	default:
+ 		writeGeminiError(w, 502, "upstream error: "+err.Error())
+ 	}
+@@ -562,6 +565,8 @@ func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string)
+ 		status := 502
+ 		if _, ok := err.(*ModelDowngradedError); ok {
+ 			status = 429
++		} else if _, ok := err.(*toolDispatchError); ok {
++			status = 422
+ 		}
+ 		recordRequest("gemini.generateContent", g.modelName, g.prompt, "", res, status, err.Error(), false)
+ 		writeGeminiCallError(w, err)
+@@ -666,8 +671,12 @@ func (s *geminiStream) thought(d string) {
+ 
+ // fail 在已开流后报错：HTTP 状态码改不了了，就把 Google 形状的错误体当最后一块发出去。
+ func (s *geminiStream) fail(err error) {
++	status, message := 502, err.Error()
++	if e, ok := err.(*toolDispatchError); ok {
++		status, message = 422, e.code+": "+e.message
++	}
+ 	s.write(map[string]interface{}{"error": map[string]interface{}{
+-		"code": 502, "message": err.Error(), "status": geminiStatus(502)}})
++		"code": status, "message": message, "status": geminiStatus(status)}})
+ 	s.end()
+ }
+ 
+@@ -710,6 +719,8 @@ func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model s
+ 		status := 502
+ 		if _, ok := err.(*ModelDowngradedError); ok {
+ 			status = 429
++		} else if _, ok := err.(*toolDispatchError); ok {
++			status = 422
+ 		}
+ 		recordRequest("gemini.streamGenerateContent", g.modelName, g.prompt, "", res, status, err.Error(), true)
+ 		if st.Started() {
+diff --git a/internal/app/latency_test.go b/internal/app/latency_test.go
+index 20d2e81b0e99325fcb87618c0cef273a8c63f754..487c42e15e9464a8f4165473839ceb3e27b41e57 100644
+--- a/internal/app/latency_test.go
++++ b/internal/app/latency_test.go
+@@ -112,8 +112,35 @@ func TestContextFileKeepsToolProtocolInline(t *testing.T) {
+ 	}
+ }
+ 
++// firstClosedToolFence models the old early-stop rule. Keep it as a fixture
++// to verify the transport primitive and catch accidental production reuse.
++func firstClosedToolFence(tools []map[string]interface{}) func(string) bool {
++	names := declaredToolNames(tools)
++	if len(names) == 0 {
++		return nil
++	}
++	return func(text string) bool {
++		// 围栏外的引用标记先剥掉。围栏内交给 decodeToolCallBody，字符串里的标记留着。
++		text = stripCiteMarkersOutsideFences(text)
++		i := strings.Index(text, toolFenceOpen)
++		if i < 0 {
++			return false
++		}
++		after := text[i+len(toolFenceOpen):]
++		body, _, ok := toolFenceEnd(after, false)
++		if !ok {
++			return false
++		}
++		raw, _ := decodeToolCallBody(strings.TrimSpace(after[:body]))
++		if raw == nil {
++			return false
++		}
++		return names[toolCallName(raw)]
++	}
++}
++
+ func TestToolCallComplete(t *testing.T) {
+-	done := toolCallComplete(toolsFixture("bash"))
++	done := firstClosedToolFence(toolsFixture("bash"))
+ 	cases := []struct {
+ 		text string
+ 		want bool
+@@ -129,10 +156,10 @@ func TestToolCallComplete(t *testing.T) {
+ 	}
+ 	for _, c := range cases {
+ 		if got := done(c.text); got != c.want {
+-			t.Errorf("toolCallComplete(%q) = %v, want %v", c.text, got, c.want)
++			t.Errorf("firstClosedToolFence(%q) = %v, want %v", c.text, got, c.want)
+ 		}
+ 	}
+-	if toolCallComplete(nil) != nil {
++	if firstClosedToolFence(nil) != nil {
+ 		t.Error("没有工具时不应做判定")
+ 	}
+ }
+@@ -296,7 +323,7 @@ func TestToolCallStopsUpstreamRead(t *testing.T) {
+ 		src := &countingReader{chunks: frames}
+ 		var sent strings.Builder
+ 		gate := newToolFenceGate(func(s string) { sent.WriteString(s) })
+-		lh := newLineHandler(gate.Push, nil, toolCallComplete(toolsFixture("bash")), nil)
++		lh := newLineHandler(gate.Push, nil, firstClosedToolFence(toolsFixture("bash")), nil)
+ 
+ 		raw, _, err := readModelCheckedBody(stopReader{src, &lh.stop}, lh.cb, time.Now(), 200,
+ 			fmt.Sprintf(`[1,null,null,null,"%s"]`, hexID))
+@@ -317,7 +344,7 @@ func TestToolCallStopsUpstreamRead(t *testing.T) {
+ 
+ 	// 非流式（onDelta 为 nil）同样提前收尾，但不能把 tracker 记成「已发给客户端」，否则失败时不能重试。
+ 	src := &countingReader{chunks: [][]byte{genFrame("好的\n"+call, false), genFrame("好的\n"+call, false)}}
+-	lh := newLineHandler(nil, nil, toolCallComplete(toolsFixture("bash")), nil)
++	lh := newLineHandler(nil, nil, firstClosedToolFence(toolsFixture("bash")), nil)
+ 	if _, _, err := readModelCheckedBody(stopReader{src, &lh.stop}, lh.cb, time.Now(), 200, `[1,null,null,null,"x"]`); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/internal/app/messages.go b/internal/app/messages.go
+index 0a2e0bbe2bc9a8de9b50e06fb84a58dfec596091..5bcc3716427a86069e27c645fc3e17a410b95113 100644
+--- a/internal/app/messages.go
++++ b/internal/app/messages.go
+@@ -51,7 +51,7 @@ type ToolCallFunction struct {
+ func messagesToPrompt(messages []map[string]interface{}, tools []map[string]interface{},
+ 	toolChoice interface{}) (string, promptCtx) {
+ 	pp := buildPromptParts(messages, tools, toolChoice)
+-	return pp.join(), promptCtx{Latest: latestUserMessage(messages), Head: pp.head, Tail: pp.tail}
++	return pp.join(), promptCtx{Latest: latestUserMessage(messages), Head: pp.head, Tail: pp.tail, ToolChoice: toolChoice}
+ }
+ 
+ // promptCtx 是拼好的 prompt 之外、超长转附件时仍要内联的部分。
+@@ -60,9 +60,10 @@ func messagesToPrompt(messages []map[string]interface{}, tools []map[string]inte
+ // 末尾锚点是模型肯吐 ```tool_call``` 的关键（见 buildPromptParts 里的判据），
+ // 整段塞进 message.txt 后正文只剩一句「去读附件」，锚点就失效了。
+ type promptCtx struct {
+-	Latest string // 最新那条用户消息
+-	Head   string // 工具格式说明与定义，没有工具时为空
+-	Tail   string // 末尾的工具锚点提醒，没有工具时为空
++	Latest     string // 最新那条用户消息
++	Head       string // 工具格式说明与定义，没有工具时为空
++	Tail       string // 末尾的工具锚点提醒，没有工具时为空
++	ToolChoice any    // 用同一约束检查最终发给调用者的工具名称
+ }
+ 
+ // promptParts 是 prompt 的三段：工具说明、对话历史、末尾提醒。
+@@ -119,6 +120,7 @@ func buildPromptParts(messages []map[string]interface{}, tools []map[string]inte
+ 	var parts []string
+ 
+ 	toolsInjected := false
++	hasEdit := false
+ 	mode, forced := parseToolChoice(toolChoice)
+ 	if len(tools) > 0 && mode != "none" {
+ 		var defs []map[string]interface{}
+@@ -133,6 +135,7 @@ func buildPromptParts(messages []map[string]interface{}, tools []map[string]inte
+ 			if forced != "" && name != forced {
+ 				continue // 指定了函数名，其余不进 prompt
+ 			}
++			hasEdit = hasEdit || name == "edit"
+ 			defs = append(defs, map[string]interface{}{
+ 				"name":        name,
+ 				"description": getStr(fn, "description"),
+@@ -246,6 +249,10 @@ func buildPromptParts(messages []map[string]interface{}, tools []map[string]inte
+ 			"When the request needs a tool, emit the tool_call block now."
+ 	}
+ 
++	if hasEdit {
++		pp.tail += "\nFor edit, copy oldText exactly from the file and make newText different. " +
++			"If an edit reports identical content, do not repeat those arguments."
++	}
+ 	pp.body = parts
+ 	return pp
+ }
+@@ -605,8 +612,11 @@ func parseToolCallsDiag(text string) (string, []ToolCall, []toolFenceDiag) {
+ 		rest = after[next:]
+ 		bodyText := strings.TrimSpace(after[:body])
+ 		raw, err := decodeToolCallBody(bodyText)
+-		if raw == nil {
++		if raw == nil || unclosed {
+ 			detail := describeToolJSONError(err)
++			if unclosed && raw != nil {
++				detail = "tool JSON must have a closing fence"
++			}
+ 			if unclosed {
+ 				detail = "not closed; " + detail
+ 			}
+@@ -883,14 +893,7 @@ func argsObject(v interface{}) (string, bool) {
+ 	return string(b), true
+ }
+ 
+-// toolCallComplete 返回一个判定函数：累积正文里出现了**闭合且能解析**、函数名在
+-// tools 里的 ```tool_call``` 块时为真，表示这一轮的工具调用已经确定，可以不等上游
+-// 收尾。没有工具时返回 nil（不做判定）。
+-//
+-// 提示词要求一轮只出一个 tool_call 块、不带别的正文（见 buildPromptParts 末尾锚点），
+-// 所以第一个合法块闭合就收尾。函数名不认识或 JSON 不完整时不收尾，照旧等上游
+-// 结束 —— 宁可慢，不把半截或错的调用当成结果。
+-func toolCallComplete(tools []map[string]interface{}) func(string) bool {
++func declaredToolNames(tools []map[string]interface{}) map[string]bool {
+ 	names := map[string]bool{}
+ 	for _, tool := range tools {
+ 		fn := tool
+@@ -901,27 +904,7 @@ func toolCallComplete(tools []map[string]interface{}) func(string) bool {
+ 			names[n] = true
+ 		}
+ 	}
+-	if len(names) == 0 {
+-		return nil
+-	}
+-	return func(text string) bool {
+-		// 围栏外的引用标记先剥掉。围栏内交给 decodeToolCallBody，字符串里的标记留着。
+-		text = stripCiteMarkersOutsideFences(text)
+-		i := strings.Index(text, toolFenceOpen)
+-		if i < 0 {
+-			return false
+-		}
+-		after := text[i+len(toolFenceOpen):]
+-		body, _, ok := toolFenceEnd(after, false)
+-		if !ok {
+-			return false
+-		}
+-		raw, _ := decodeToolCallBody(strings.TrimSpace(after[:body]))
+-		if raw == nil {
+-			return false
+-		}
+-		return names[toolCallName(raw)]
+-	}
++	return names
+ }
+ 
+ // parseToolChoice 解析 OpenAI 的 tool_choice。
+@@ -941,6 +924,10 @@ func parseToolChoice(tc interface{}) (string, string) {
+ 				return "required", n
+ 			}
+ 		}
++		// Responses API uses a flat {"type":"function","name":...} selector.
++		if n := getStr(v, "name"); getStr(v, "type") == "function" && n != "" {
++			return "required", n
++		}
+ 	}
+ 	return "auto", ""
+ }
+diff --git a/internal/app/server.go b/internal/app/server.go
+index fb84c3f183c774e71e56b5d0c435744b4393ebf6..f867c1a53e355d3e03a2c965b0fe2623337b447b 100644
+--- a/internal/app/server.go
++++ b/internal/app/server.go
+@@ -140,7 +140,9 @@ func callGemini(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig
+ 	if imageFallbackEligible(mc) {
+ 		onDelta, onReasoning = noteEmitted(onDelta, &emitted), noteEmitted(onReasoning, &emitted)
+ 	}
+-	res, err := generateWithFiles(ctx, prompt, pc, mc, images, onDelta, onReasoning, toolCallComplete(tools))
++	// A closed fence can still be revised by the upstream stream. Wait for
++	// normal transport completion; only convert final arguments to calls.
++	res, err := generateWithFiles(ctx, prompt, pc, mc, images, onDelta, onReasoning, nil)
+ 	if err != nil {
+ 		if shouldImageFallback(mc, err, emitted.Load()) {
+ 			text, fres, ferr := imageFallback(ctx, prompt, pc, images, res, err)
+@@ -170,34 +172,18 @@ func callGemini(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig
+ 		}
+ 		return text, nil, res, nil
+ 	}
+-	// 文本模型被上游切去生图 / 音乐（#105）：产物照样附在正文后面。
+-	if len(res.Artifacts) > 0 {
+-		var toolCalls []ToolCall
+-		if len(tools) > 0 {
+-			text, toolCalls = parseToolCalls(text)
+-		}
+-		return appendArtifactMarkdown(text, res.Artifacts), toolCalls, res, nil
+-	}
+-	if text == "" {
+-		// 上游拒绝时只回一个结束帧、没有内容帧（实测被拒时 raw 仅 216
+-		// 字节）。这种情况必须报错：以前会当成空回复返回 200 + content:null，
+-		// 客户端看不出请求其实失败了。
+-		// 注意不能用 BardErrorInfo 判错 —— 正常响应的结束帧里也带这个码。
++	if text == "" && len(res.Artifacts) == 0 {
+ 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
+ 	}
+ 	var toolCalls []ToolCall
+ 	var fenceDiags []toolFenceDiag
+ 	if len(tools) > 0 {
+ 		text, toolCalls, fenceDiags = parseToolCallsDiag(text)
++		if err := rejectInvalidToolTurn(len(res.Raw), tools, pc.ToolChoice, toolCalls, fenceDiags); err != nil {
++			return "", nil, res, err
++		}
+ 	}
+-	// 回复只有一个解析不了的 ```tool_call``` 围栏（JSON 写坏 / 没有工具名）时，
+-	// parseToolCalls 剥掉围栏后正文为空、也没有调用。跟 callGeminiConv 一样报错，
+-	// 不能回 200 + content:null 且不带 tool_calls —— 客户端看不出请求其实失败了。
+-	// 诊断只带围栏体长度和 json 错误类型/偏移，不带正文。
+-	if text == "" && len(toolCalls) == 0 {
+-		return "", nil, res, unparseableToolCallError(len(res.Raw), fenceDiags)
+-	}
+-	return text, toolCalls, res, nil
++	return appendArtifactMarkdown(text, res.Artifacts), toolCalls, res, nil
+ }
+ 
+ // mediaReply 组装媒体模型（生图/音乐/视频）的回复。
+@@ -312,6 +298,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	prompt, pc := messagesToPrompt(messages, tools, req["tool_choice"])
++	if len(tools) > 0 {
++		w.Header().Set("X-Gemini-Tool-Arguments", "verbatim")
++	}
+ 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+ 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty prompt"}})
+ 		return
+@@ -364,12 +353,19 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		status := 502
+ 		if downgraded {
+ 			status = 429
++		} else if _, ok := err.(*toolDispatchError); ok {
++			status = 422
+ 		}
+ 		recordRequest("chat.completions", modelName, prompt, "", res, status, err.Error(), stream)
+ 		if sse != nil && sse.Started() {
+ 			sse.Fail(err) // 已经开流，HTTP 状态码改不了了
+ 			return
+ 		}
++		if e, ok := err.(*toolDispatchError); ok {
++			w.Header().Set("X-Should-Retry", "false")
++			writeJSON(w, 422, map[string]any{"error": e.fields()})
++			return
++		}
+ 		if downgraded {
+ 			writeModelDowngraded(w, mde)
+ 			return
+@@ -576,6 +572,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 
+ 	prompt, pc := messagesToPrompt(messages, tools, req["tool_choice"])
++	if len(tools) > 0 {
++		w.Header().Set("X-Gemini-Tool-Arguments", "verbatim")
++	}
+ 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+ 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty input"}})
+ 		return
+@@ -691,10 +690,15 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
+ 		status := 502
+ 		if downgraded {
+ 			status = 429
++		} else if _, ok := err.(*toolDispatchError); ok {
++			status = 422
+ 		}
+ 		recordRequest("responses", modelName, prompt, "", res, status, err.Error(), stream)
+ 		if stream {
+-			errObj := map[string]string{"message": err.Error()}
++			errObj := map[string]any{"message": err.Error()}
++			if e, ok := err.(*toolDispatchError); ok {
++				errObj = e.fields()
++			}
+ 			if downgraded {
+ 				errObj["code"] = "model_downgraded"
+ 			}
+@@ -710,6 +714,11 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
+ 			})
+ 			return
+ 		}
++		if e, ok := err.(*toolDispatchError); ok {
++			w.Header().Set("X-Should-Retry", "false")
++			writeJSON(w, 422, map[string]any{"error": e.fields()})
++			return
++		}
+ 		if downgraded {
+ 			writeModelDowngraded(w, mde)
+ 			return
+diff --git a/internal/app/sse.go b/internal/app/sse.go
+index a16866d90e08bccf3bae20714d1e5049bf844e9b..0268c865fdbaa635b02a1bf731812b2d736c160d 100644
+--- a/internal/app/sse.go
++++ b/internal/app/sse.go
+@@ -129,11 +129,15 @@ func (s *sseWriter) Finish(reason string, usage map[string]int) {
+ // 此时 HTTP 状态码已经是 200，改不了了。
+ func (s *sseWriter) Fail(err error) {
+ 	s.start()
++	fields := map[string]any{"message": err.Error(), "type": "upstream_error"}
++	if e, ok := err.(*toolDispatchError); ok {
++		fields = e.fields()
++	}
+ 	c := map[string]interface{}{
+ 		"id": s.id, "object": "chat.completion.chunk",
+ 		"created": s.created, "model": s.model,
+ 		"choices": []map[string]interface{}{},
+-		"error":   map[string]string{"message": err.Error(), "type": "upstream_error"},
++		"error":   fields,
+ 	}
+ 	b, _ := json.Marshal(c)
+ 	fmt.Fprintf(s.w, "data: %s\n\n", b)
+diff --git a/internal/app/tool_dispatch.go b/internal/app/tool_dispatch.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..740010f6b9b5b2f3e32c4df0b52669cf813fb30a
+--- /dev/null
++++ b/internal/app/tool_dispatch.go
+@@ -0,0 +1,82 @@
++package app
++
++import "encoding/json"
++
++// A non-retryable refusal, not a local tool result. No path, file body or tool
++// arguments belong in the error. The caller can request one corrected turn.
++type toolDispatchError struct{ code, message string }
++
++func (e *toolDispatchError) Error() string { return e.message }
++
++func (e *toolDispatchError) fields() map[string]any {
++	return map[string]any{"message": e.message, "type": "tool_contract_error", "code": e.code, "retryable": false}
++}
++
++var errNoOpEdit = &toolDispatchError{
++	"tool_edit_no_change",
++	"Edit rejected before execution: every oldText/newText pair is identical, or edits is empty. Request a corrected edit; do not replay the same arguments.",
++}
++
++// Reject a whole turn if any proposed call would violate the caller's contract.
++// Do not rewrite the arguments: a mixed batch can include a real change.
++func validateFinalToolCalls(tools []map[string]interface{}, choice any, calls []ToolCall) error {
++	if len(tools) == 0 {
++		return nil
++	}
++	mode, forced := parseToolChoice(choice)
++	if mode == "required" && len(calls) == 0 {
++		return &toolDispatchError{"tool_call_required", "The model returned no call for this tool-required turn."}
++	}
++	if len(calls) == 0 {
++		return nil
++	}
++	names := declaredToolNames(tools)
++	for _, call := range calls {
++		name := call.Function.Name
++		switch {
++		case mode == "none":
++			return &toolDispatchError{"tool_call_not_allowed", "Tool execution is disabled for this turn."}
++		case !names[name]:
++			return &toolDispatchError{"tool_call_undeclared", "The model requested an undeclared tool."}
++		case forced != "" && name != forced:
++			return &toolDispatchError{"tool_choice_mismatch", "The model did not select the requested tool."}
++		case name == "edit" && isPiNoOpEdit(call.Function.Arguments):
++			return errNoOpEdit
++		}
++	}
++	return nil
++}
++
++// Recognize only the current Pi edit batch and its legacy flat shape.
++// No case, whitespace or newline normalization: these strings are exact.
++func isPiNoOpEdit(raw string) bool {
++	type edit struct {
++		Old *string `json:"oldText"`
++		New *string `json:"newText"`
++	}
++	same := func(e edit) bool { return e.Old != nil && e.New != nil && *e.Old == *e.New }
++	var args struct {
++		edit
++		Edits *[]edit `json:"edits"`
++	}
++	if json.Unmarshal([]byte(raw), &args) != nil {
++		return false // other shapes stay with the client-side schema validator
++	}
++	if args.Edits == nil {
++		return same(args.edit)
++	}
++	for _, e := range *args.Edits {
++		if !same(e) {
++			return false
++		}
++	}
++	return true
++}
++
++// Invalid final fences must not dispatch a partial batch that happened to parse.
++func rejectInvalidToolTurn(rawBytes int, tools []map[string]interface{}, choice any, calls []ToolCall, diags []toolFenceDiag) error {
++	if len(diags) != 0 {
++		return unparseableToolCallError(rawBytes, diags)
++	}
++	return validateFinalToolCalls(tools, choice, calls)
++}
+diff --git a/internal/app/tool_dispatch_test.go b/internal/app/tool_dispatch_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..db4b718426ec0601cdd9905aaa6fc1059d56ef4b
+--- /dev/null
++++ b/internal/app/tool_dispatch_test.go
+@@ -0,0 +1,190 @@
++package app
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++)
++
++func fencedTool(name, args string) string {
++	return fmt.Sprintf("%s\n{\"name\":%q,\"arguments\":%s}\n%s", toolFenceOpen, name, args, toolFenceClose)
++}
++
++func TestToolDispatchOnlyFinalFrame(t *testing.T) {
++	model := Models["gemini-3.5-flash-lite"]
++	tools := toolsFixture("edit")
++	const same = "{\"path\":\"fixture.md\",\"edits\":[{\"oldText\":\"[demo.jpg]\",\"newText\":\"[demo.jpg]\"}]}"
++	const changed = "{\"path\":\"fixture.md\",\"edits\":[{\"oldText\":\"[demo.jpg]\",\"newText\":\"![示意](demo.jpg) [cite: 1]\"}]}"
++	original := generateWithFiles
++	t.Cleanup(func() { generateWithFiles = original })
++	for _, stream := range []bool{false, true} {
++		t.Run(fmt.Sprint(stream), func(t *testing.T) {
++			for _, tc := range []struct {
++				draft, final string
++				wantNoOp     bool
++			}{
++				{same, changed, false},
++				{changed, same, true},
++			} {
++				var read int
++				generateWithFiles = func(_ context.Context, _ string, _ promptCtx, _ ModelConfig, _ []pendingUpload,
++					delta, reasoning func(string), stopWhen func(string) bool) (*StreamResult, error) {
++					// Use production read/early-stop machinery: old callGemini exits on frame 1.
++					src := &countingReader{chunks: [][]byte{genFrame(fencedTool("edit", tc.draft), false), genFrame(fencedTool("edit", tc.final), false)}}
++					lh := newLineHandler(delta, reasoning, stopWhen, nil)
++					wire, _, err := readBody(stopReader{src, &lh.stop}, lh.cb, time.Now())
++					read = src.reads
++					return &StreamResult{Raw: string(wire), Emitted: lh.tracker.emitted}, err
++				}
++				var out strings.Builder
++				var delta func(string)
++				if stream {
++					delta = newToolFenceGate(func(s string) { out.WriteString(s) }).Push
++				}
++				_, calls, _, err := callGemini(context.Background(), "edit fixture", promptCtx{}, model, tools, nil, delta, nil)
++				if read != 2 || out.Len() != 0 {
++					t.Fatalf("must wait for both frames and keep raw fence private: reads=%d out=%q", read, out.String())
++				}
++				if tc.wantNoOp {
++					if err != errNoOpEdit || len(calls) != 0 {
++						t.Fatalf("a later no-op must never dispatch an earlier draft: calls=%+v err=%v", calls, err)
++					}
++				} else if err != nil || len(calls) != 1 || !strings.Contains(calls[0].Function.Arguments, "![示意](demo.jpg) [cite: 1]") {
++					t.Fatalf("expected exact revised Markdown argument: calls=%+v err=%v", calls, err)
++				}
++			}
++		})
++	}
++}
++
++func TestToolDispatchContract(t *testing.T) {
++	tools := append(toolsFixture("edit"), toolsFixture("write")...)
++	forced := map[string]any{"type": "function", "name": "edit"}
++	for _, tc := range []struct {
++		label, response string
++		choice          any
++		want            string
++	}{
++		{"batch-no-op", fencedTool("edit", "{\"edits\":[{\"oldText\":\"same\",\"newText\":\"same\"},{\"oldText\":\"x\",\"newText\":\"x\"}]}"), "auto", "tool_edit_no_change"},
++		{"legacy-no-op", fencedTool("edit", "{\"oldText\":\"a\",\"newText\":\"a\"}"), "auto", "tool_edit_no_change"},
++		{"empty-batch", fencedTool("edit", "{\"edits\":[]}"), "auto", "tool_edit_no_change"},
++		{"real-edit-in-mixed-batch", fencedTool("edit", "{\"edits\":[{\"oldText\":\"same\",\"newText\":\"same\"},{\"oldText\":\"one\",\"newText\":\"two\"}]}"), "auto", ""},
++		{"space-is-significant", fencedTool("edit", "{\"oldText\":\"one \",\"newText\":\"one\"}"), "required", ""},
++		{"delete-is-a-valid-edit", fencedTool("edit", "{\"oldText\":\"one\",\"newText\":\"\"}"), forced, ""},
++		{"same-strings-in-write-are-not-edits", fencedTool("write", "{\"oldText\":\"a\",\"newText\":\"a\"}"), "auto", ""},
++		{"declared-but-disabled", fencedTool("write", "{}"), "none", "tool_call_not_allowed"},
++		{"undeclared", fencedTool("read", "{}"), "auto", "tool_call_undeclared"},
++		{"wrong-selected-tool", fencedTool("write", "{}"), forced, "tool_choice_mismatch"},
++		{"missing-required-tool", "A plain answer", "required", "tool_call_required"},
++		{"valid-JSON-with-unclosed-fence", toolFenceOpen + "\n{\"name\":\"write\",\"arguments\":{}}", "auto", "unparseable"},
++		{"mixed-good-and-unclosed", fencedTool("write", "{}") + "\n" + toolFenceOpen + "\n{\"name\":\"edit\",\"arguments\":{}}", "auto", "unparseable"},
++	} {
++		t.Run(tc.label, func(t *testing.T) {
++			_, calls, diags := parseToolCallsDiag(tc.response)
++			err := rejectInvalidToolTurn(len(tc.response), tools, tc.choice, calls, diags)
++			switch tc.want {
++			case "":
++				if err != nil || len(calls) != 1 {
++					t.Fatalf("valid call rejected: calls=%+v err=%v", calls, err)
++				}
++			case "unparseable":
++				if err == nil || !strings.Contains(err.Error(), "not closed") {
++					t.Fatalf("unclosed fence accepted: %#v / %v", calls, err)
++				}
++				if tc.label == "valid-JSON-with-unclosed-fence" && len(calls) != 0 {
++					t.Fatalf("parser returned a call before its fence closed: %#v", calls)
++				}
++			default:
++				e, ok := err.(*toolDispatchError)
++				if !ok || e.code != tc.want {
++					t.Fatalf("want %q, got %v", tc.want, err)
++				}
++			}
++		})
++	}
++}
++
++func TestToolDispatchNoOpTerminatesAPIWithoutExecution(t *testing.T) {
++	old := generateWithFiles
++	calls := 0
++	const arg = "{\"path\":\"private-test-path.md\",\"edits\":[{\"oldText\":\"private-test-body\",\"newText\":\"private-test-body\"}]}"
++	generateWithFiles = func(_ context.Context, _ string, _ promptCtx, _ ModelConfig, _ []pendingUpload,
++		delta, _ func(string), _ func(string) bool) (*StreamResult, error) {
++		calls++
++		response := fencedTool("edit", arg)
++		if delta != nil {
++			// Open the stream before the semantic rejection; terminal error must be in-band.
++			response = "Checking.\n" + response
++			delta(response)
++		}
++		return &StreamResult{Raw: conversationTestRaw(t, response)}, nil
++	}
++	t.Cleanup(func() { generateWithFiles = old })
++	const model = "gemini-3.5-flash-lite"
++	for _, tc := range []struct {
++		path, body string
++		stream     bool
++		handler    http.HandlerFunc
++	}{
++		{"/v1/chat/completions", "{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"edit fixture\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit\"}}],\"stream\":%t}", false, handleChatCompletions},
++		{"/v1/chat/completions", "{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"edit fixture\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"edit\"}}],\"stream\":%t}", true, handleChatCompletions},
++		{"/v1/responses", "{\"model\":\"" + model + "\",\"input\":\"edit fixture\",\"tools\":[{\"type\":\"function\",\"name\":\"edit\"}],\"stream\":%t}", false, handleResponses},
++		{"/v1/responses", "{\"model\":\"" + model + "\",\"input\":\"edit fixture\",\"tools\":[{\"type\":\"function\",\"name\":\"edit\"}],\"stream\":%t}", true, handleResponses},
++		{"/v1beta/generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"edit fixture\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"edit\"}]}]}", false,
++			func(w http.ResponseWriter, r *http.Request) { handleGenerateContent(w, r, model) }},
++		{"/v1beta/streamGenerateContent?alt=sse", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"edit fixture\"}]}],\"tools\":[{\"functionDeclarations\":[{\"name\":\"edit\"}]}]}", true,
++			func(w http.ResponseWriter, r *http.Request) { handleStreamGenerateContent(w, r, model) }},
++	} {
++		t.Run(fmt.Sprintf("%s/%t", tc.path, tc.stream), func(t *testing.T) {
++			body := tc.body
++			if strings.Contains(body, "%t") {
++				body = fmt.Sprintf(body, tc.stream)
++			}
++			w := httptest.NewRecorder()
++			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
++			count := calls
++			tc.handler(w, req)
++			if calls != count+1 {
++				t.Fatalf("a no-op must consume only the initial generation, got %d", calls-count)
++			}
++			result := w.Body.String()
++			wantStatus := 422
++			if tc.stream {
++				wantStatus = 200
++			}
++			if w.Code != wantStatus || !strings.Contains(result, "tool_edit_no_change") {
++				t.Fatalf("expected terminal rejection: status=%d result=%s", w.Code, result)
++			}
++			for _, unwanted := range []string{"private-test-", "\"tool_calls\"", "\"function_call\"", "\"functionCall\"", "response.completed"} {
++				if strings.Contains(result, unwanted) {
++					t.Fatalf("payload/dispatch leaked (%q): %s", unwanted, result)
++				}
++			}
++			if !tc.stream && w.Header().Get("X-Should-Retry") != "false" {
++				t.Fatal("semantic contract rejection must not invite SDK retry")
++			}
++			if !strings.Contains(tc.path, "/v1beta/") && (!strings.Contains(result, "\"retryable\":false") || w.Header().Get("X-Gemini-Tool-Arguments") != "verbatim") {
++				t.Fatalf("contract metadata missing: %s", result)
++			}
++		})
++	}
++}
++
++func TestToolDispatchConversationDoesNotStoreNoOpOrRetry(t *testing.T) {
++	resetConversationTestState(t)
++	n := 0
++	stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
++		n++
++		st.turn++
++		return &StreamResult{Raw: conversationTestRaw(t, fencedTool("edit", "{\"oldText\":\"a\",\"newText\":\"a\"}"))}, nil
++	})
++	msg := []map[string]any{{"role": "user", "content": "edit fixture"}}
++	_, calls, _, err := callGeminiConv(context.Background(), msg, Models["gemini-3.5-flash-lite"], toolsFixture("edit"), "auto", nil, nil)
++	if err != errNoOpEdit || len(calls) != 0 || n != 1 || len(convStore) != 0 {
++		t.Fatalf("no-op should not dispatch, retry or save an assistant turn: err=%v calls=%+v n=%d cache=%d", err, calls, n, len(convStore))
++	}
++}

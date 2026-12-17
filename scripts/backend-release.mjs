@@ -12,11 +12,14 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const pinPath = path.join(root, 'lib/backend-release.json');
 const release = JSON.parse(fs.readFileSync(pinPath, 'utf8'));
 const args = process.argv.slice(2);
+const candidate = args.includes('--tool-candidate');
+if (candidate && args.length !== 1) throw new Error('--tool-candidate is a host-only build; do not combine it with release options');
+if (candidate) release.version += '-tool-test'; // in-memory only; never update official pins
 const writePins = args.includes('--write-pins');
 const verify = args.includes('--verify');
 const requested = args.find(arg => arg.startsWith('--target='))?.slice('--target='.length);
 for (const arg of args) {
-  if (!['--write-pins', '--verify'].includes(arg) && !arg.startsWith('--target=')) throw new Error(`Unknown argument: ${arg}`);
+  if (!['--write-pins', '--verify', '--tool-candidate'].includes(arg) && !arg.startsWith('--target=')) throw new Error(`Unknown argument: ${arg}`);
 }
 const platforms = {
   'darwin-arm64': ['darwin', 'arm64'],
@@ -26,11 +29,11 @@ const platforms = {
   'win32-x64': ['windows', 'amd64'],
   'win32-arm64': ['windows', 'arm64']
 };
-const target = requested === 'host' ? `${process.platform}-${process.arch}` : requested;
+const target = candidate || requested === 'host' ? `${process.platform}-${process.arch}` : requested;
 if (target && !platforms[target]) throw new Error(`Unsupported target: ${target}`);
 if (writePins && (target || verify)) throw new Error('--write-pins requires a full build without --verify');
 const targets = target ? [target] : Object.keys(platforms);
-const output = path.join(root, 'backend-build', 'release');
+const output = path.join(root, 'backend-build', candidate ? 'tool-candidate' : 'release');
 fs.mkdirSync(output, { recursive: true });
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-backend-build-'));
 const source = path.join(scratch, 'source');
@@ -45,7 +48,7 @@ const patchSha256 = hash(fs.readFileSync(patchPath));
 const flags = ['-trimpath', '-buildvcs=false', '-ldflags=-s -w'];
 
 try {
-  if (verify && release.patchSha256 !== patchSha256) {
+  if ((verify || candidate) && release.patchSha256 !== patchSha256) {
     throw new Error(`Release pin mismatch for patches/argon.patch: built ${patchSha256}`);
   }
   let upstream = path.join(root, 'backend-source');
@@ -61,14 +64,18 @@ try {
   // Relative archive paths also work with Git for Windows' tar, which otherwise
   // treats the drive letter in C:\\... as a remote archive host.
   execFileSync('tar', ['-xf', 'upstream.tar', '-C', 'source'], { cwd: scratch });
-  execFileSync('git', ['apply', '--check', patchPath], { cwd: source, stdio: 'inherit' });
-  execFileSync('git', ['apply', patchPath], { cwd: source, stdio: 'inherit' });
+  const patches = [patchPath];
+  if (candidate) patches.push(path.join(root, 'patches/tool-dispatch.patch'));
+  for (const patch of patches) {
+    execFileSync('git', ['apply', '--check', patch], { cwd: source, stdio: 'inherit' });
+    execFileSync('git', ['apply', patch], { cwd: source, stdio: 'inherit' });
+  }
   const versionPath = path.join(source, 'internal/app/server.go');
   const server = fs.readFileSync(versionPath, 'utf8');
   const versionLine = /^const Version = "[^"]+"$/m;
   if (!versionLine.test(server)) throw new Error('Backend version declaration not found');
   fs.writeFileSync(versionPath, server.replace(versionLine, `const Version = ${JSON.stringify(release.version)}`));
-  console.log(`Testing ${release.version} from ${release.upstream.commit} with patches/argon.patch`);
+  console.log(`Testing ${release.version} from ${release.upstream.commit} with ${patches.map(p => path.basename(p)).join(' + ')}`);
   go(['version']);
   go(['test', './...', '-count=1']);
 
@@ -114,7 +121,7 @@ try {
       fs.writeFileSync(pinPath, `${JSON.stringify({ ...meta, patchSha256, binaries }, null, 2)}\n`);
     }
   }
-  console.log(`Release artifacts ready: ${output}`);
+  console.log(`${candidate ? 'Test candidate (not installed)' : 'Release artifacts'} ready: ${output}`);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
